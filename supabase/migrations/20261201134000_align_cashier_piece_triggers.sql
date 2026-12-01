@@ -1,5 +1,5 @@
 -- ==============================================================================
--- Migration : Alignement des triggers de numérotation des pièces de caisse (20261201120000)
+-- Migration : Alignement des triggers de numérotation des pièces de caisse (20261201134000)
 --
 -- Contexte : la base de production attribue la pièce comptable CSH1/AAAA/NNNNN
 -- uniquement lors de la comptabilisation (status = 'posted'), via
@@ -37,6 +37,13 @@ DECLARE
   candidat_piece text;
   existe boolean;
 BEGIN
+  -- Un utilisateur connecté non administrateur (accès PostgREST direct) ne peut
+  -- jamais imposer sa propre pièce à l'insertion. Sur UPDATE, la pièce existante
+  -- est protégée par trg_protect_cashier_transaction_integrity.
+  IF TG_OP = 'INSERT' AND (SELECT auth.uid()) IS NOT NULL AND NOT public.is_admin() THEN
+    NEW.piece_comptable := NULL;
+  END IF;
+
   IF NEW.piece_comptable IS NOT NULL AND btrim(NEW.piece_comptable) <> '' THEN
     RETURN NEW;
   END IF;
