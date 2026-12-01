@@ -367,3 +367,15 @@ describe('hasPermission (Server Access Control - Least Privilege)', () => {
     expect(allowed).toBe(true);
   });
 });
+describe('isRpcUnavailableError', () => {
+  it('n’autorise le repli direct que si la fonction RPC est indisponible', async () => {
+    const { isRpcUnavailableError } = await import('./access-control.handlers');
+    expect(isRpcUnavailableError({ code: 'PGRST202' })).toBe(true);
+    expect(isRpcUnavailableError({ code: '42883' })).toBe(true);
+    expect(isRpcUnavailableError({ code: '42501' })).toBe(false);
+    expect(isRpcUnavailableError({ code: 'P0001' })).toBe(false);
+    expect(isRpcUnavailableError({ code: '23505' })).toBe(false);
+    expect(isRpcUnavailableError({})).toBe(false);
+    expect(isRpcUnavailableError(null)).toBe(false);
+  });
+});

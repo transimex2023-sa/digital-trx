@@ -28,6 +28,17 @@ const sendMutationError = (res: express.Response, error: { code?: string; messag
   res.status(500).json({ error: 'Impossible d’enregistrer la modification des accès.' });
 };
 
+/**
+ * Le repli direct ne doit servir que lorsque la fonction RPC est indisponible
+ * (absente du schéma / du cache PostgREST). Toute autre erreur est un refus
+ * métier ou une erreur de données renvoyé par la base : il doit être respecté.
+ */
+const RPC_UNAVAILABLE_CODES = new Set(['PGRST202', '42883']);
+export const isRpcUnavailableError = (error: { code?: string } | null | undefined): boolean =>
+  Boolean(error?.code && RPC_UNAVAILABLE_CODES.has(error.code));
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const runAccessMutation = async (
   req: express.Request,
   res: express.Response,
@@ -74,7 +85,12 @@ const runAccessMutation = async (
       return;
     }
 
-    // Repli direct résilient pour les administrateurs si la fonction RPC est bloquée
+    if (!isRpcUnavailableError(error)) {
+      sendMutationError(res, error);
+      return;
+    }
+
+    // Repli direct pour les administrateurs, uniquement si la fonction RPC est indisponible
     console.warn(`Repli administratif direct pour l’opération ${operation}:`, error.message);
     const { data: actorProfile } = await adminClient
       .from('profiles')
@@ -89,9 +105,17 @@ const runAccessMutation = async (
 
     let fallbackData: Record<string, unknown> = {};
 
+    const targetUserId = String(payload['userId'] || '');
+    const targetRoleId = String(payload['roleId'] || '');
+    if (
+      (operation === 'user.role.assign' || operation === 'user.role.revoke') &&
+      (!UUID_PATTERN.test(targetUserId) || !UUID_PATTERN.test(targetRoleId))
+    ) {
+      res.status(400).json({ error: 'Les données de la demande sont invalides.' });
+      return;
+    }
+
     if (operation === 'user.role.assign') {
-      const targetUserId = String(payload['userId'] || '');
-      const targetRoleId = String(payload['roleId'] || '');
       const expiresAt = (payload['expiresAt'] as string | null | undefined) || null;
 
       const { data: targetRole, error: roleFetchErr } = await adminClient
@@ -106,9 +130,8 @@ const runAccessMutation = async (
         return;
       }
 
-      // Règle d’unicité : purge préalable des anciens rôles de l'utilisateur
-      await adminClient.from('access_user_roles').delete().eq('user_id', targetUserId);
-
+      // Écriture du nouveau rôle AVANT la purge des anciens : en cas d'échec,
+      // l'utilisateur conserve ses rôles existants au lieu de se retrouver sans rôle.
       const { error: upsertErr } = await adminClient.from('access_user_roles').upsert({
         user_id: targetUserId,
         role_id: targetRoleId,
@@ -123,6 +146,18 @@ const runAccessMutation = async (
         return;
       }
 
+      // Règle d’unicité : purge des autres rôles de l'utilisateur
+      const { error: purgeErr } = await adminClient
+        .from('access_user_roles')
+        .delete()
+        .eq('user_id', targetUserId)
+        .neq('role_id', targetRoleId);
+      if (purgeErr) {
+        console.error('Erreur lors de la purge des anciens rôles (repli direct):', purgeErr.message);
+        sendMutationError(res, purgeErr);
+        return;
+      }
+
       fallbackData = { userId: targetUserId, roleKey: targetRole.role_key, expiresAt };
 
       await adminClient.from('access_audit_log').insert({
@@ -134,14 +169,41 @@ const runAccessMutation = async (
         after_state: fallbackData,
       });
     } else if (operation === 'user.role.revoke') {
-      const targetUserId = String(payload['userId'] || '');
-      const targetRoleId = String(payload['roleId'] || '');
+      // Invariant : ne jamais retirer le dernier administrateur.
+      const { data: revokedRole, error: revokedRoleErr } = await adminClient
+        .from('access_roles')
+        .select('role_key')
+        .eq('id', targetRoleId)
+        .maybeSingle();
+      if (revokedRoleErr) {
+        sendMutationError(res, revokedRoleErr);
+        return;
+      }
+      if (revokedRole?.role_key === 'admin') {
+        const { count, error: countErr } = await adminClient
+          .from('access_user_roles')
+          .select('user_id', { count: 'exact', head: true })
+          .eq('role_id', targetRoleId)
+          .neq('user_id', targetUserId);
+        if (countErr) {
+          sendMutationError(res, countErr);
+          return;
+        }
+        if (!count) {
+          res.status(409).json({ error: 'Impossible de retirer le dernier administrateur.' });
+          return;
+        }
+      }
 
-      await adminClient
+      const { error: revokeErr } = await adminClient
         .from('access_user_roles')
         .delete()
         .eq('user_id', targetUserId)
         .eq('role_id', targetRoleId);
+      if (revokeErr) {
+        sendMutationError(res, revokeErr);
+        return;
+      }
 
       fallbackData = { userId: targetUserId, roleId: targetRoleId, revoked: true };
 

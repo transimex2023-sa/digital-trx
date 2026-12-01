@@ -55,6 +55,12 @@ describe('cashier.utils', () => {
       expect(requiresCashierDraftBeforeEdit('posted', 'caissiere')).toBe(true);
     });
 
+    it('interdit aussi aux managers et autres rôles de modifier une opération comptabilisée', () => {
+      expect(requiresCashierDraftBeforeEdit('posted', 'manager')).toBe(true);
+      expect(requiresCashierDraftBeforeEdit('posted', 'tresorier')).toBe(true);
+      expect(requiresCashierDraftBeforeEdit('posted', undefined)).toBe(true);
+    });
+
     it('n’empêche pas l’admin de modifier une opération comptabilisée', () => {
       expect(requiresCashierDraftBeforeEdit('posted', 'admin')).toBe(false);
     });
