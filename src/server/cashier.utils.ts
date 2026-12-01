@@ -40,10 +40,14 @@ export const normalizeDateToDay = (rawDate?: string | null): string => {
   return trimmed;
 };
 
+/**
+ * Une opération comptabilisée n'est modifiable que par un administrateur.
+ * Les autres rôles doivent l'annuler puis la ressaisir.
+ */
 export const requiresCashierDraftBeforeEdit = (
   status: string | null | undefined,
   role: string | null | undefined
-): boolean => role === 'caissiere' && status === 'posted';
+): boolean => status === 'posted' && role !== 'admin';
 
 export interface CashierCandidateRow {
   id?: string;

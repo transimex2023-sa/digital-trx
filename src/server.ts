@@ -443,7 +443,13 @@ const saveOperationHandler = async (req: express.Request, res: express.Response)
       }
     }
 
-    const status = payload.status === 'posted' ? 'posted' : (payload.status === 'cancelled' ? 'cancelled' : 'draft');
+    // Une opération est toujours créée en brouillon : la comptabilisation et l'annulation
+    // passent exclusivement par PATCH /status (contrôles, pièce comptable, journal d'audit).
+    if (payload.status !== undefined && payload.status !== null && payload.status !== 'draft') {
+      res.status(400).json({ error: 'Une opération est créée en brouillon. Utilisez la comptabilisation ou l’annulation pour changer son statut.' });
+      return;
+    }
+    const status = 'draft';
 
     const rowToInsert = {
       piece_comptable: null,
@@ -580,7 +586,7 @@ const updateOperationHandler = async (req: express.Request, res: express.Respons
     }
 
     if (requiresCashierDraftBeforeEdit(existingRow.status, authenticatedUser?.role)) {
-      res.status(409).json({ error: 'Remettez l’opération en brouillon avant de la modifier.' });
+      res.status(409).json({ error: 'Une opération comptabilisée ne peut pas être modifiée : annulez-la puis ressaisissez-la, ou demandez à un administrateur de la remettre en brouillon.' });
       return;
     }
 
@@ -613,12 +619,10 @@ const updateOperationHandler = async (req: express.Request, res: express.Respons
       updateData['category'] = effectiveCategory;
     }
 
-    if (payload.status !== undefined) {
-      if (!['draft', 'posted', 'cancelled'].includes(payload.status)) {
-        res.status(400).json({ error: 'Le statut de l’opération est invalide.' });
-        return;
-      }
-      updateData['status'] = payload.status;
+    // Le statut ne se modifie que via PATCH /status (contrôles et audit dédiés).
+    if (payload.status !== undefined && payload.status !== existingRow.status) {
+      res.status(400).json({ error: 'Le statut ne peut pas être modifié ici. Utilisez la comptabilisation, l’annulation ou la remise en brouillon.' });
+      return;
     }
 
     if (payload.noDossier !== undefined || payload.no_dossier !== undefined || payload.matriculeVehicule !== undefined || payload.matricule_vehicule !== undefined) {
@@ -975,6 +979,12 @@ export const updateOperationsStatusHandler = async (req: express.Request, res: e
       }
     }
 
+    const hasPostedRows = rowsToCheck.some((row) => row.status === 'posted');
+    if (hasPostedRows && newStatus === 'draft' && userRole !== 'admin') {
+      res.status(403).json({ error: 'Seul un administrateur est autorisé à remettre en brouillon une opération comptabilisée.' });
+      return;
+    }
+
     // Contrôle d'habilitation et d'appartenance :
     // - Les administrateurs et caissières autorisées (disposant de la permission cashier.status_update)
     //   sont habilités à gérer le statut (comptabiliser, annuler, remettre en brouillon) des opérations de caisse.
@@ -1028,33 +1038,20 @@ export const updateOperationsStatusHandler = async (req: express.Request, res: e
       return;
     }
 
-    // Sécurisation et garantie d'attribution séquentielle immuable de la pièce comptable Odoo (CSH1/AAAA/NNNNN)
-    if (newStatus === 'posted' && updatedRows && updatedRows.length > 0) {
-      const rowsNeedingPiece = updatedRows.filter((r) => !r.piece_comptable || !String(r.piece_comptable).trim());
-      if (rowsNeedingPiece.length > 0) {
-        for (const row of rowsNeedingPiece) {
-          const rawDate = row.date || rowsToCheck.find((c) => c.id === row.id)?.date;
-          const year = normalizeDateToDay(rawDate as string)?.slice(0, 4) || new Date().getFullYear().toString();
-          const { data: maxPieceRows } = await adminClient
-            .from('cashier_transactions')
-            .select('piece_comptable')
-            .ilike('piece_comptable', `CSH1/${year}/%`);
-
-          let maxNum = 0;
-          for (const item of maxPieceRows || []) {
-            const match = String(item.piece_comptable || '').match(/^CSH1\/\d{4}\/(\d{5})$/);
-            if (match) {
-              const num = parseInt(match[1], 10);
-              if (num > maxNum) maxNum = num;
-            }
-          }
-          const nextPiece = `CSH1/${year}/${String(maxNum + 1).padStart(5, '0')}`;
-          await adminClient
-            .from('cashier_transactions')
-            .update({ piece_comptable: nextPiece })
-            .eq('id', row.id);
-          row.piece_comptable = nextPiece;
-        }
+    // La pièce comptable (CSH1/AAAA/NNNNN) est attribuée atomiquement par le trigger
+    // PostgreSQL trg_assign_piece_comptable_on_post. Si une ligne comptabilisée revient
+    // sans pièce, le trigger est absent : on annule la comptabilisation plutôt que de
+    // laisser des écritures validées sans numéro.
+    if (newStatus === 'posted') {
+      const rowsWithoutPiece = (updatedRows || []).filter((r) => !r.piece_comptable || !String(r.piece_comptable).trim());
+      if (rowsWithoutPiece.length > 0) {
+        console.error('[CASHIER_STATUS_UPDATE] Pièce comptable non attribuée par la base pour:', rowsWithoutPiece.map((r) => r.id));
+        await Promise.all(rowsWithoutPiece.map((row) => adminClient
+          .from('cashier_transactions')
+          .update({ status: rowsToCheck.find((c) => c.id === row.id)?.status || 'draft' })
+          .eq('id', row.id)));
+        res.status(500).json({ error: 'La numérotation des pièces comptables est indisponible : comptabilisation annulée. Contactez un administrateur.' });
+        return;
       }
     }
 
@@ -1069,7 +1066,7 @@ export const updateOperationsStatusHandler = async (req: express.Request, res: e
         details: {
           piece_comptable: row.piece_comptable,
           status: 'posted',
-          previous_status: 'draft',
+          previous_status: rowsToCheck.find((c) => c.id === row.id)?.status ?? null,
           montant: row.montant,
           category: row.category,
         },
@@ -1085,16 +1082,23 @@ export const updateOperationsStatusHandler = async (req: express.Request, res: e
         details: { piece_comptable: row.piece_comptable, status: 'cancelled' },
         ipAddress: req.ip || null,
       })));
-    } else if (newStatus === 'draft' && hasCancelledRows) {
-      await Promise.all((updatedRows || []).map((row) => writeAuditLog(adminClient, {
-        userId: callerId,
-        userEmail: authenticatedUser?.email,
-        userRole,
-        action: 'RESET_CANCELLED_OPERATION',
-        entityId: row.id,
-        details: { piece_comptable: row.piece_comptable, status: 'draft', previous_status: 'cancelled' },
-        ipAddress: req.ip || null,
-      })));
+    } else if (newStatus === 'draft') {
+      const resetRows = (updatedRows || []).filter((row) => {
+        const previous = rowsToCheck.find((c) => c.id === row.id)?.status;
+        return previous === 'posted' || previous === 'cancelled';
+      });
+      await Promise.all(resetRows.map((row) => {
+        const previous = rowsToCheck.find((c) => c.id === row.id)?.status;
+        return writeAuditLog(adminClient, {
+          userId: callerId,
+          userEmail: authenticatedUser?.email,
+          userRole,
+          action: previous === 'posted' ? 'RESET_POSTED_OPERATION' : 'RESET_CANCELLED_OPERATION',
+          entityId: row.id,
+          details: { piece_comptable: row.piece_comptable, status: 'draft', previous_status: previous },
+          ipAddress: req.ip || null,
+        });
+      }));
     }
 
     const enriched = (updatedRows || []).map((r) => formatPersistedPieceComptable(r));
