@@ -2,6 +2,7 @@ import express from 'express';
 import { UserRole } from '../app/core/models/auth.model';
 import { getSupabaseAdmin } from './auth';
 import { syncUserAccessRole } from './access-role-sync';
+import { checkRoleGrant } from './collaborators.guards';
 
 /**
  * Création d'un collaborateur (POST /api/collaborators & /api/users)
@@ -70,6 +71,13 @@ export const createCollaboratorHandler = async (req: express.Request, res: expre
       });
       return;
     }
+  }
+
+  const creator = (req as unknown as Record<string, unknown>)['user'] as { role?: string } | undefined;
+  const grantError = checkRoleGrant(creator?.role, rawRole);
+  if (grantError) {
+    res.status(grantError.status).json({ error: grantError.error });
+    return;
   }
 
   let authUserId: string | null = null;

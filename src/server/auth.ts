@@ -145,7 +145,7 @@ export const lookupVerifiedUser = async (
   return result;
 };
 
-const getAdminEmailsFromEnv = (): string[] => {
+export const getAdminEmailsFromEnv = (): string[] => {
   return (process.env['ADMIN_EMAILS'] || '')
     .split(',')
     .map((email) => email.trim().toLowerCase())
